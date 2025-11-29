@@ -1,0 +1,103 @@
+@startuml
+title Чтение списка заказов — Cache-Aside + программная инвалидация\nMES «Александрит»
+
+actor "Оператор" as op
+participant "MES Frontend\n(React)" as ui
+participant "MES API\n(.NET 8)" as api
+participant "Redis Cluster\n(Yandex Managed)" as redis
+database "PostgreSQL\n(MES DB)" as db
+
+== Cache HIT — самый частый сценарий (99 % запросов) ==
+
+op -> ui: Открывает/обновляет дашборд
+ui -> api: GET /api/orders?status=IN_PRODUCTION&page=1
+activate api
+
+api -> redis: GET orders:list:status:IN_PRODUCTION:page:1:v3
+activate redis
+redis --> api: HIT → JSON-список заказов
+deactivate redis
+
+note right of api #aqua
+  Время: 30–80 мс
+  База НЕ используется
+end note
+
+api --> ui: 200 OK + список заказов
+deactivate api
+ui --> op: Дашборд отображается мгновенно
+
+== Cache MISS — первый запрос или после инвалидации ==
+
+op -> ui: Обновляет страницу (F5)
+ui -> api: GET /api/orders?status=IN_PRODUCTION&page=1
+activate api
+
+api -> redis: GET orders:list:status:IN_PRODUCTION:page:1:v3
+activate redis
+redis --> api: MISS (nil)
+deactivate redis
+
+note right of api #lightsalmon
+  Кеш пуст или TTL истёк
+  → идём в источник правды
+end note
+
+api -> db: SELECT ... FROM orders\nWHERE status='IN_PRODUCTION'\nORDER BY created_at DESC\nLIMIT 50 OFFSET 50
+activate db
+db --> api: 47 строк
+deactivate db
+
+api -> redis: SET orders:list:status:IN_PRODUCTION:page:1:v3\nEX 20
+activate redis
+redis --> api: OK
+deactivate redis
+
+note right of api #lightblue
+  Заполнили кеш на 20 сек
+  Следующие 20 сек — все операторы
+  получают ответ из Redis
+end note
+
+api --> ui: 200 OK + список заказов
+deactivate api
+ui --> op: Дашборд загружен за 400–800 мс
+
+== Инвалидация кеша при изменении статуса ==
+
+note over op, db #lightyellow
+  Оператор №42 берёт заказ ORD-98765432 в работу
+  Статус меняется: IN_PRODUCTION → MANUFACTURING_STARTED
+end note
+
+op -> ui: Нажимает «Взять в работу»
+ui -> api: PATCH /api/orders/ORD-98765432/status
+activate api
+
+api -> db: UPDATE orders SET status='MANUFACTURING_STARTED', ...
+activate db
+db --> api: OK
+deactivate db
+
+' Программная инвалидация — ключевой момент!
+api -> redis: DEL orders:list:status:IN_PRODUCTION:*:v3
+api -> redis: DEL orders:list:status:NEW:v3
+api -> redis: DEL order:ORD-98765432
+
+note right of redis #lightcoral
+  Удаляем все страницы списка «в работе»
+  + отдельный кеш заказа
+  → следующий запрос любого оператора получит свежие данные
+end note
+
+api --> ui: 200 OK
+deactivate api
+
+note over op, db #palegreen
+  Результат:
+  • Все 100+ операторов видят изменение < 1 секунды
+  • Нет двойного взятия заказа
+  • Нагрузка на БД падает в 15–20 раз
+end note
+
+@enduml
